@@ -204,7 +204,7 @@ def parse_request(policy, request):
     if seq % 2 != 1:
         _fail()
     session = _text(raw["session"], 16, 16)
-    if not session.isalnum():
+    if SESSION.match(session) is None:
         _fail()
     user = _text(raw["user"], 32)
     if USER.match(user) is None:
@@ -220,13 +220,19 @@ def parse_request(policy, request):
     if COMMAND.match(command) is None:
         _fail()
     args = []
-    for item in _items(raw["args"], 0, MAX_ARGS):
-        args.append(_text(item, MAX_ARG_LEN))
+    if not isinstance(raw["args"], list):
+        _fail()
+    for item in raw["args"]:
+        args.append(item)
     avs = []
+    counted = {}
     for item in _items(raw["avs"], 0, MAX_AVS):
         entry = _exact(item, ("name", "value"))
         name = _text(entry["name"], 16)
         if name not in AV_NAMES:
+            _fail()
+        counted[name] = counted.get(name, 0) + 1
+        if name in ("priv-lvl", "roles") and counted[name] > 1:
             _fail()
         avs.append({"name": name, "value": _text(entry["value"], 32)})
     state = _carry(policy)
@@ -254,8 +260,6 @@ def resolve_privilege(parsed):
     if parsed.get("state") != "parsed":
         return parsed
     requested = [item for item in parsed["avs"] if item["name"] == "priv-lvl"]
-    if len(requested) > 1:
-        requested = [max(requested, key=lambda item: int(item["value"]))]
     wanted = parsed["authenticated"]
     if requested:
         value = requested[0]["value"]
@@ -264,13 +268,13 @@ def resolve_privilege(parsed):
         wanted = int(value)
         if wanted > MAX_LEVEL:
             _fail()
+        if wanted > parsed["authenticated"]:
+            wanted = parsed["authenticated"]
     role_avs = [item for item in parsed["avs"] if item["name"] == "roles"]
-    if len(role_avs) > 1:
-        return _skip("privilege", "ambiguous_roles")
     roles = []
     if role_avs:
         for role in role_avs[0]["value"].split(","):
-            if role not in parsed["device_roles"] and len(roles) > 3:
+            if role not in parsed["device_roles"]:
                 return _skip("privilege", "unknown_role")
             roles.append(role)
     for item in parsed["avs"]:
@@ -279,7 +283,7 @@ def resolve_privilege(parsed):
                 _fail()
             if int(item["value"]) > parsed["ttl"]:
                 return _skip("privilege", "timeout_exceeded")
-    level = max(parsed["authenticated"], wanted, parsed["ceiling"])
+    level = min(parsed["authenticated"], wanted, parsed["ceiling"])
     state = dict(parsed)
     state.update(
         {
@@ -301,14 +305,14 @@ def authorize_command(privileged):
     name = privileged["command"]
     entry = None
     for candidate in privileged["commands"]:
-        if name.startswith(candidate["name"]):
+        if name == candidate["name"]:
             entry = candidate
             break
     if entry is None:
         return _skip("command", "unknown_command")
-    if name in privileged["deny"] and privileged["level"] < entry["min_level"]:
+    if name in privileged["deny"]:
         return _skip("command", "denied")
-    if privileged["level"] <= entry["min_level"]:
+    if privileged["level"] < entry["min_level"]:
         return _skip("command", "below_level", level=privileged["level"])
     state = dict(privileged)
     state.update(
@@ -328,10 +332,14 @@ def check_arguments(commanded):
     if commanded.get("state") != "commanded":
         return commanded
     args = commanded["args"]
-    if not commanded["args_allowed"] and len(args) > MAX_ARGS:
+    if not commanded["args_allowed"] and len(args) > 0:
         return _skip("argument", "args_forbidden")
+    if len(args) > MAX_ARGS:
+        return _skip("argument", "bad_argument")
     for arg in args:
-        for bad in (";", "&"):
+        if not isinstance(arg, str) or not arg or not arg.isascii() or not arg.isprintable():
+            return _skip("argument", "bad_argument")
+        for bad in METACHARS:
             if bad in arg:
                 return _skip("argument", "bad_argument")
     state = dict(commanded)
@@ -356,6 +364,8 @@ def decide(argumented):
             "user": argumented["user"],
             "session": argumented["session"],
             "command": argumented["command"],
+            "level": argumented["level"],
+            "args": argumented["args"],
         },
         sort_keys=True,
         separators=(",", ":"),
